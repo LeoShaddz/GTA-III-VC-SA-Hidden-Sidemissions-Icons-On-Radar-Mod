@@ -1,0 +1,90 @@
+name: Build SideMissionIcons (GTA III, Vice City, San Andreas)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mod:
+          - GTA3SideMissionIcons
+          - GTAVCSideMissionIcons
+          - GTASASideMissionIcons
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # GTA III / Vice City / San Andreas sao jogos de 32 bits: os .asi precisam ser compilados em x86
+      - name: Setup MSVC (x86)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+
+      # Procura o .cpp/.ini do mod na pasta <mod>/ ou na raiz do repositorio
+      - name: Locate sources
+        shell: pwsh
+        run: |
+          $m = "${{ matrix.mod }}"
+          $dir = if (Test-Path "$m/$m.cpp") { $m } elseif (Test-Path "$m.cpp") { "." } else { $null }
+          if (-not $dir) { throw "Nao achei $m.cpp (nem na raiz, nem na pasta $m/)" }
+          "SRC_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Fonte de $m em: $dir"
+
+      - name: Build ${{ matrix.mod }}.asi
+        shell: cmd
+        run: |
+          cd "%SRC_DIR%"
+          cl /nologo /O2 /MD /LD /W3 /D_CRT_SECURE_NO_WARNINGS ${{ matrix.mod }}.cpp /Fe:${{ matrix.mod }}.asi /link /DLL user32.lib
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $m = "${{ matrix.mod }}"
+          $src = $env:SRC_DIR
+          $out = "dist/$m"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item "$src/$m.asi" $out
+          if (Test-Path "$src/$m.ini") { Copy-Item "$src/$m.ini" $out } else { Write-Warning "$m.ini nao encontrado" }
+          # texturas dos icones (.txd): pega as da pasta do mod; se nao houver, as da raiz
+          $txd = Get-ChildItem -Path $src -Filter *.txd -File -ErrorAction SilentlyContinue
+          if ($txd) { $txd | Copy-Item -Destination $out } else { Write-Warning "Nenhum .txd em $src (copie os radar_*.txd para essa pasta)" }
+          Compress-Archive -Path "$out/*" -DestinationPath "$m.zip" -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.mod }}
+          path: dist/${{ matrix.mod }}/*
+
+      - name: Upload zip (para o release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: zip-${{ matrix.mod }}
+          path: ${{ matrix.mod }}.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download zips
+        uses: actions/download-artifact@v4
+        with:
+          pattern: zip-*
+          merge-multiple: true
+          path: zips
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: zips/*.zip
